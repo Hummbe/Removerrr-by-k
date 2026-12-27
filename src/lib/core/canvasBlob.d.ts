@@ -1,7 +1,8 @@
 export function canvasToBlob(
-  canvas: HTMLCanvasElement | OffscreenCanvas,
+  canvas: HTMLCanvasElement,
   type?: string,
   options?: {
+    quality?: number;
     unavailableMessage?: string;
     nullBlobMessage?: string;
   }

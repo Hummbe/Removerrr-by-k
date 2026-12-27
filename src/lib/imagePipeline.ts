@@ -35,7 +35,6 @@ export interface PipelineResult {
   watermarkMeta: WatermarkMeta | null;
   inputMetadata: MetadataScanReport;
   outputMetadata: MetadataScanReport;
-  usedWorker: boolean;
   timings: {
     watermarkMs: number;
     metadataMs: number;
@@ -65,13 +64,24 @@ function throwIfAborted(signal?: AbortSignal): void {
   }
 }
 
+function yieldToUiPaint(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => setTimeout(resolve, 0));
+    } else {
+      setTimeout(resolve, 0);
+    }
+  });
+}
+
 /**
  * Full two-stage client-side image processing pipeline:
- *   Stage 1 ("removing_watermark"): Runs Gemini Reverse Alpha Blending via `gemini-watermark-remover`.
- *   Stage 2 ("removing_metadata"): Re-encodes pixel buffer via clean offscreen HTML5 Canvas
- *     to strip EXIF, IPTC, XMP, GPS, ICC, and AI tags, then verifies zero metadata via `exifr`.
+ *   Stage 1 ("removing_watermark"): Runs Gemini Reverse Alpha Blending using standard DOM Canvas & HTMLImageElement.
+ *   Stage 2 ("removing_metadata"): Re-encodes pixel buffer via fresh DOM Canvas + `canvas.toBlob()`,
+ *     then scans the final Blob with `exifr` + container chunk inspection to confirm zero metadata.
  *
  * Emits live stage updates: "idle" -> "removing_watermark" -> "removing_metadata" -> "done" | "error".
+ * Never swallows Stage 1 or Stage 2 errors.
  */
 export async function processImagePipeline(
   inputFile: Blob & { name?: string },
@@ -95,40 +105,70 @@ export async function processImagePipeline(
   try {
     throwIfAborted(signal);
 
-    // Inspect original input metadata in parallel/header-only before stripping
-    const inputMetadataPromise = inspectImageMetadata(inputFile);
+    // Inspect original input metadata before stripping
+    const inputMetadata = await inspectImageMetadata(inputFile);
+    throwIfAborted(signal);
 
     // --- Stage 1: Remove Watermark ---
     notify('removing_watermark', 'Removing Gemini watermark…');
+    await yieldToUiPaint();
+    throwIfAborted(signal);
+
     const stage1StartedAt = performance.now();
-    const stage1Result = await removeWatermarkFromBlob(inputFile, {
-      adaptiveMode,
-    });
+    let stage1Result: Awaited<ReturnType<typeof removeWatermarkFromBlob>>;
+    try {
+      stage1Result = await removeWatermarkFromBlob(inputFile, {
+        adaptiveMode,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Stage 1 (Remove watermark) failed: ${msg}`);
+    }
+
+    if (!stage1Result?.blob || stage1Result.blob.size === 0 || stage1Result.blob === inputFile) {
+      throw new Error('Stage 1 (Remove watermark) failed: did not produce a valid processed Blob');
+    }
     const watermarkMs = Math.round(performance.now() - stage1StartedAt);
 
     throwIfAborted(signal);
 
     // --- Stage 2: Remove Metadata & Verify Zero Metadata ---
     notify('removing_metadata', 'Stripping EXIF, GPS, ICC & AI tags…');
+    await yieldToUiPaint();
+    throwIfAborted(signal);
+
     const stage2StartedAt = performance.now();
     const targetMimeType =
       outputFormat === 'auto'
         ? normalizeSupportedMimeType(inputFile)
         : outputFormat;
 
-    // Pass Stage 1's output into Stage 2; once stripImageMetadata finishes,
-    // Stage 1's intermediate blob goes out of scope so memory is reclaimed cleanly.
-    const stage2Result = await stripImageMetadata(stage1Result.blob, {
-      targetMimeType,
-      quality,
-    });
+    let stage2Result: Awaited<ReturnType<typeof stripImageMetadata>>;
+    try {
+      stage2Result = await stripImageMetadata(stage1Result.blob, {
+        targetMimeType,
+        quality,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') throw err;
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(`Stage 2 (Remove metadata) failed: ${msg}`);
+    }
+
+    if (
+      !stage2Result?.blob ||
+      stage2Result.blob.size === 0 ||
+      stage2Result.blob === inputFile ||
+      stage2Result.blob === stage1Result.blob
+    ) {
+      throw new Error('Stage 2 (Remove metadata) failed: did not produce a newly encoded clean Blob');
+    }
+
     const metadataMs = Math.round(performance.now() - stage2StartedAt);
-
-    throwIfAborted(signal);
-
-    const inputMetadata = await inputMetadataPromise;
     const totalMs = Math.round(performance.now() - totalStartedAt);
 
+    throwIfAborted(signal);
     notify('done', 'Watermark & metadata cleanly removed');
 
     return {
@@ -139,7 +179,6 @@ export async function processImagePipeline(
       watermarkMeta: stage1Result.meta,
       inputMetadata,
       outputMetadata: stage2Result.verification,
-      usedWorker: stage1Result.usedWorker,
       timings: {
         watermarkMs,
         metadataMs,

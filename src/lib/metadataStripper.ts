@@ -1,4 +1,6 @@
 import exifr from 'exifr';
+import { canvasToBlob } from './core/canvasBlob.js';
+import { loadHtmlImageFromBlob } from './watermarkRemover';
 
 export type SupportedImageMimeType = 'image/png' | 'image/jpeg' | 'image/webp';
 
@@ -89,16 +91,13 @@ async function scanJpegMetadataMarkers(blob: Blob): Promise<string[]> {
     if (markerBytes[0] !== 0xff) break;
 
     let marker = markerBytes[1];
-    // Skip fill 0xFF padding bytes
     while (marker === 0xff && offset + 2 < blob.size) {
       offset += 1;
       const next = await readSliceBytes(blob, offset + 1, offset + 2);
       marker = next[0];
     }
 
-    // SOS (0xDA) or EOI (0xD9): metadata markers appear before entropy scan
     if (marker === 0xda || marker === 0xd9) break;
-    // Standalone markers without length
     if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
       offset += 2;
       continue;
@@ -109,8 +108,6 @@ async function scanJpegMetadataMarkers(blob: Blob): Promise<string[]> {
     const segLen = (lenBytes[0] << 8) | lenBytes[1];
     if (segLen < 2) break;
 
-    // APP1..APP15 (0xE1..0xEF) and COM (0xFE) carry EXIF, XMP, IPTC, ICC, C2PA, comments
-    // Note: APP0 (0xE0) is standard JFIF baseline density header
     if (marker >= 0xe1 && marker <= 0xef) {
       findings.push(`JPEG:APP${marker - 0xe0}`);
     } else if (marker === 0xfe) {
@@ -156,7 +153,6 @@ async function scanContainerChunks(blob: Blob): Promise<string[]> {
   if (type === 'image/jpeg' || type === 'image/jpg') return scanJpegMetadataMarkers(blob);
   if (type === 'image/webp') return scanWebpMetadataChunks(blob);
 
-  // Fallback magic-byte detection if blob.type is empty
   const magic = await readSliceBytes(blob, 0, Math.min(12, blob.size));
   if (magic.length >= 4 && magic[0] === 0x89 && magic[1] === 0x50) {
     return scanPngMetadataChunks(blob);
@@ -175,7 +171,7 @@ function classifyFoundCategories(tags: string[], chunkFindings: string[]): strin
   const joined = `${tags.join(' ')} ${chunkFindings.join(' ')}`.toLowerCase();
 
   if (/\b(gps|latitude|longitude|altitude)\b/.test(joined)) categories.add('GPS');
-  if (/\b(exif|make|model|lens|exposure|iso|fnumber|datetime|software|app1|eXIf)\b/i.test(joined)) {
+  if (/\b(exif|make|model|lens|exposure|iso|fnumber|datetime|software|app1|exif)\b/i.test(joined)) {
     categories.add('EXIF');
   }
   if (/\b(xmp|creator|rights|description|app1)\b/.test(joined)) categories.add('XMP');
@@ -188,11 +184,10 @@ function classifyFoundCategories(tags: string[], chunkFindings: string[]): strin
   return [...categories];
 }
 
-/**
- * Scan an image Blob with `exifr` and lightweight container chunk inspection
- * to detect any EXIF, IPTC, XMP, GPS, ICC, or AI generation text metadata.
- */
-export async function inspectImageMetadata(blob: Blob): Promise<MetadataScanReport> {
+async function runMetadataScan(
+  blob: Blob,
+  strictExifr: boolean
+): Promise<MetadataScanReport> {
   let parsed: Record<string, unknown> | undefined;
   try {
     parsed = (await exifr.parse(blob, {
@@ -206,7 +201,12 @@ export async function inspectImageMetadata(blob: Blob): Promise<MetadataScanRepo
       ihdr: false,
       multiSegment: true,
     })) as Record<string, unknown> | undefined;
-  } catch {
+  } catch (error) {
+    if (strictExifr) {
+      throw new Error(
+        `exifr verification scan failed: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
     parsed = undefined;
   }
 
@@ -237,6 +237,13 @@ export async function inspectImageMetadata(blob: Blob): Promise<MetadataScanRepo
   };
 }
 
+/**
+ * Inspect an uploaded input image for pre-existing metadata tags before stripping.
+ */
+export async function inspectImageMetadata(blob: Blob): Promise<MetadataScanReport> {
+  return runMetadataScan(blob, false);
+}
+
 function resolveCanvasMimeType(mime: SupportedImageMimeType): SupportedImageMimeType {
   if (mime === 'image/jpeg' || mime === 'image/webp' || mime === 'image/png') {
     return mime;
@@ -244,132 +251,20 @@ function resolveCanvasMimeType(mime: SupportedImageMimeType): SupportedImageMime
   return 'image/png';
 }
 
-async function decodeImageForCleanCanvas(blob: Blob): Promise<{
-  source: ImageBitmap | HTMLImageElement;
-  width: number;
-  height: number;
-  cleanup: () => void;
-}> {
-  if (typeof createImageBitmap === 'function') {
-    // Default imageOrientation ('from-image') bakes any EXIF orientation into the pixels
-    const bitmap = await createImageBitmap(blob);
-    return {
-      source: bitmap,
-      width: bitmap.width,
-      height: bitmap.height,
-      cleanup: () => {
-        if (typeof bitmap.close === 'function') {
-          bitmap.close();
-        }
-      },
-    };
-  }
-
-  const url = URL.createObjectURL(blob);
-  try {
-    const img = new Image();
-    img.decoding = 'async';
-    await new Promise<void>((resolve, reject) => {
-      img.onload = () => resolve();
-      img.onerror = () => reject(new Error('Failed to decode image for metadata stripping'));
-      img.src = url;
-    });
-    return {
-      source: img,
-      width: img.naturalWidth || img.width,
-      height: img.naturalHeight || img.height,
-      cleanup: () => {
-        img.src = '';
-      },
-    };
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
-
-async function encodeCleanCanvasBlob(
-  source: ImageBitmap | HTMLImageElement,
-  width: number,
-  height: number,
-  mimeType: SupportedImageMimeType,
-  quality: number
-): Promise<{ blob: Blob; actualMimeType: SupportedImageMimeType }> {
-  // Prefer an unattached HTML5 Canvas when DOM is available for widest Safari/Chrome
-  // PNG/JPEG/WebP encoder compatibility; fall back to OffscreenCanvas in worker contexts.
-  if (typeof document !== 'undefined') {
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    try {
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        throw new Error('Could not acquire 2D canvas context for metadata stripping');
-      }
-      if (mimeType === 'image/jpeg') {
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, width, height);
-      }
-      ctx.drawImage(source, 0, 0, width, height);
-
-      const blob = await new Promise<Blob | null>((resolve) => {
-        canvas.toBlob((b) => resolve(b), mimeType, mimeType === 'image/png' ? undefined : quality);
-      });
-
-      if (!blob) {
-        throw new Error(
-          `Browser failed to encode ${width}×${height} image (canvas memory limit exceeded)`
-        );
-      }
-
-      const actualMimeType = resolveCanvasMimeType(
-        (blob.type as SupportedImageMimeType) || mimeType
-      );
-      return { blob, actualMimeType };
-    } finally {
-      // Immediately release backing GPU/CPU surface to protect mobile Safari/Chrome memory
-      canvas.width = 0;
-      canvas.height = 0;
-    }
-  }
-
-  if (typeof OffscreenCanvas !== 'undefined') {
-    const canvas = new OffscreenCanvas(width, height);
-    try {
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        throw new Error('Could not acquire OffscreenCanvas 2D context');
-      }
-      if (mimeType === 'image/jpeg') {
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, width, height);
-      }
-      ctx.drawImage(source, 0, 0, width, height);
-      const blob = await canvas.convertToBlob({
-        type: mimeType,
-        quality: mimeType === 'image/png' ? undefined : quality,
-      });
-      const actualMimeType = resolveCanvasMimeType(
-        (blob.type as SupportedImageMimeType) || mimeType
-      );
-      return { blob, actualMimeType };
-    } finally {
-      canvas.width = 0;
-      canvas.height = 0;
-    }
-  }
-
-  throw new Error('No HTML5 Canvas runtime available for metadata stripping');
-}
-
 /**
- * Stage 2: Strip all metadata (EXIF, IPTC, XMP, GPS, ICC, AI tags) by re-encoding
- * the raw pixel buffer through a clean offscreen HTML5 Canvas, then scan the final
- * Blob with `exifr` + container chunk inspection to confirm zero metadata remains.
+ * Stage 2: Strip all metadata (EXIF, IPTC, XMP, GPS, ICC, AI tags) by drawing the
+ * Stage 1 image via `HTMLImageElement` onto a fresh DOM `document.createElement('canvas')`,
+ * exporting strictly via `canvas.toBlob()`, releasing canvas memory immediately, and
+ * scanning the final Blob with `exifr` + container chunk inspection.
  */
 export async function stripImageMetadata(
   inputBlob: Blob,
   options: MetadataStripOptions = {}
 ): Promise<MetadataStripResult> {
+  if (typeof document === 'undefined') {
+    throw new Error('DOM document is unavailable for metadata stripping canvas');
+  }
+
   const requestedMime = resolveCanvasMimeType(
     options.targetMimeType ||
       (inputBlob.type.toLowerCase() === 'image/jpg'
@@ -379,23 +274,44 @@ export async function stripImageMetadata(
   );
   const quality = options.quality ?? 0.96;
 
-  const decoded = await decodeImageForCleanCanvas(inputBlob);
-  let encoded: { blob: Blob; actualMimeType: SupportedImageMimeType };
+  const loaded = await loadHtmlImageFromBlob(inputBlob);
+  const canvas = document.createElement('canvas');
+  canvas.width = loaded.width;
+  canvas.height = loaded.height;
+
+  let encodedBlob: Blob;
+  let actualMimeType: SupportedImageMimeType;
 
   try {
-    // Encode onto fresh canvas, then release source bitmap right away in finally
-    encoded = await encodeCleanCanvasBlob(
-      decoded.source,
-      decoded.width,
-      decoded.height,
-      requestedMime,
-      quality
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Could not acquire 2D context on HTML5 canvas for metadata stripping');
+    }
+
+    if (requestedMime === 'image/jpeg') {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+
+    ctx.drawImage(loaded.image, 0, 0, loaded.width, loaded.height);
+    // Free source image memory before canvas encoding on mobile devices
+    loaded.cleanup();
+
+    encodedBlob = await canvasToBlob(canvas, requestedMime, {
+      quality,
+      nullBlobMessage: `Stage 2 canvas.toBlob() returned null for ${loaded.width}x${loaded.height} image`,
+    });
+
+    actualMimeType = resolveCanvasMimeType(
+      (encodedBlob.type as SupportedImageMimeType) || requestedMime
     );
   } finally {
-    decoded.cleanup();
+    loaded.cleanup();
+    canvas.width = 0;
+    canvas.height = 0;
   }
 
-  const verification = await inspectImageMetadata(encoded.blob);
+  const verification = await runMetadataScan(encodedBlob, true);
   if (!verification.isClean) {
     throw new Error(
       `Metadata verification failed: residual tags remained (${verification.summary})`
@@ -403,10 +319,10 @@ export async function stripImageMetadata(
   }
 
   return {
-    blob: encoded.blob,
-    mimeType: encoded.actualMimeType,
-    width: decoded.width,
-    height: decoded.height,
+    blob: encodedBlob,
+    mimeType: actualMimeType,
+    width: loaded.width,
+    height: loaded.height,
     verification,
   };
 }

@@ -78,16 +78,6 @@ function validateImageFile(file: File): string | null {
   return `${label} is not a supported image. Please select a PNG, JPG, or WebP photo.`;
 }
 
-function getImageDimensions(url: string): Promise<{ width: number; height: number }> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () =>
-      resolve({ width: img.naturalWidth, height: img.naturalHeight });
-    img.onerror = () => reject(new Error('Could not read image dimensions'));
-    img.src = url;
-  });
-}
-
 function createId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return crypto.randomUUID();
@@ -164,20 +154,6 @@ export function App() {
     setJob(initialJob);
 
     try {
-      const dims = await getImageDimensions(originalUrl);
-
-      if (generationRef.current !== generation || controller.signal.aborted) {
-        return;
-      }
-
-      if (dims.width > 0 && dims.height > 0) {
-        setJob((prev) =>
-          prev && prev.id === initialJob.id
-            ? { ...prev, width: dims.width, height: dims.height }
-            : prev
-        );
-      }
-
       const result = await processImagePipeline(file, {
         adaptiveMode: 'auto',
         outputFormat: 'auto',
@@ -224,18 +200,15 @@ export function App() {
       ) {
         return;
       }
-      const rawMessage =
-        err instanceof Error ? err.message : 'Failed to process image';
-      const friendlyMessage = /decode|dimensions|unsupported/i.test(rawMessage)
-        ? 'Could not decode this file as a valid PNG, JPG, or WebP image.'
-        : rawMessage;
+      const exactMessage =
+        err instanceof Error ? err.message : String(err || 'Failed to process image');
       setJob((prev) =>
         prev && prev.id === initialJob.id
           ? {
               ...prev,
               stage: 'error',
               stageMessage: 'Failed',
-              error: friendlyMessage,
+              error: exactMessage,
             }
           : prev
       );
@@ -271,7 +244,18 @@ export function App() {
   };
 
   const handleDownload = () => {
-    if (!job?.processedBlob) return;
+    if (
+      !job ||
+      job.stage !== 'done' ||
+      !job.processedBlob ||
+      job.processedBlob === job.file
+    ) {
+      setValidationError(
+        'Processed output Blob is unavailable. Please re-process the image.'
+      );
+      return;
+    }
+
     triggerBlobDownload(
       job.processedBlob,
       buildCleanFilename(job.name, job.outputMimeType)

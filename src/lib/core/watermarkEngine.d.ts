@@ -29,7 +29,7 @@ export function removeRepeatedWatermarkLayers(
   passes: unknown[];
 };
 
-export type WatermarkEngineCanvas = (HTMLCanvasElement | OffscreenCanvas) & {
+export type WatermarkEngineCanvas = HTMLCanvasElement & {
   __watermarkMeta?: WatermarkMeta;
   __watermarkTiming?: Record<string, unknown>;
 };
@@ -39,7 +39,7 @@ export class WatermarkEngine {
   static create(): Promise<WatermarkEngine>;
   getAlphaMap(size: number | string): Promise<Float32Array>;
   removeWatermarkFromImage(
-    image: HTMLImageElement | HTMLCanvasElement | ImageBitmap,
+    image: HTMLImageElement | HTMLCanvasElement,
     options?: Omit<RemoveOptions, 'engine'>
   ): Promise<WatermarkEngineCanvas>;
   getWatermarkInfo(

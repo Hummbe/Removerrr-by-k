@@ -2,12 +2,10 @@
  * Removerrrr By K — TypeScript Watermark Removal Engine
  *
  * Wraps the exact mathematical Reverse Alpha Blending engine from
- * GargantuaX/gemini-watermark-remover (`src/lib/core/*`) with strict TypeScript types,
- * browser Canvas/ImageData adapters, and a Web Worker execution path for mobile responsiveness.
- *
- * Core formula:
- *   watermarked = α × logo + (1 − α) × original
- *   original    = (watermarked − α × logo) / (1 − α)
+ * GargantuaX/gemini-watermark-remover (`src/lib/core/*`) using standard
+ * DOM HTML5 Canvas (`document.createElement('canvas')`, `canvas.toBlob()`)
+ * and `HTMLImageElement` (`new Image()` + `URL.createObjectURL`) for maximum
+ * mobile Safari and Android Chrome reliability.
  */
 
 import { interpolateAlphaMap } from './core/adaptiveDetector.js';
@@ -132,7 +130,7 @@ export interface ImageDataRemovalResult {
 }
 
 export interface CanvasRemovalResult {
-  canvas: HTMLCanvasElement | OffscreenCanvas;
+  canvas: HTMLCanvasElement;
   meta: WatermarkMeta | null;
 }
 
@@ -142,7 +140,6 @@ export interface BlobRemovalResult {
   width: number;
   height: number;
   elapsedMs: number;
-  usedWorker: boolean;
 }
 
 export interface WatermarkStatusPresentation {
@@ -150,6 +147,13 @@ export interface WatermarkStatusPresentation {
   tone: 'success' | 'warning' | 'neutral';
   label: string;
   detail: string;
+}
+
+export interface LoadedHtmlImage {
+  image: HTMLImageElement;
+  width: number;
+  height: number;
+  cleanup: () => void;
 }
 
 export {
@@ -188,10 +192,73 @@ function buildEmbeddedGetAlphaMap(
 
 function requireEmbeddedMap(size: number | string): Float32Array {
   const map = getEmbeddedAlphaMap(size);
-  if (!map) {
-    throw new Error(`Missing embedded alpha map for size: ${String(size)}`);
+  if (!map || map.length === 0) {
+    throw new Error(`Failed to decode embedded watermark mask for size: ${String(size)}`);
   }
   return map;
+}
+
+/**
+ * Verify all embedded watermark alpha masks decode cleanly with zero network/CORS fetches.
+ */
+export function assertEmbeddedAlphaMapsReady(): void {
+  const requiredKeys: Array<number | string> = [
+    48,
+    96,
+    '36-v2',
+    '96-20260520',
+    '96-outline-light',
+    '96-outline-dark',
+  ];
+  for (const key of requiredKeys) {
+    requireEmbeddedMap(key);
+  }
+}
+
+/**
+ * Standard mobile-compatible image loader using `HTMLImageElement` + `URL.createObjectURL`.
+ * Explicitly waits for `img.onload` before reading `img.naturalWidth` and `img.naturalHeight`.
+ */
+export async function loadHtmlImageFromBlob(blob: Blob): Promise<LoadedHtmlImage> {
+  if (!blob || blob.size === 0) {
+    throw new Error('Cannot load empty image blob');
+  }
+
+  const objectUrl = URL.createObjectURL(blob);
+  const img = new Image();
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () =>
+        reject(new Error('Browser failed to decode image via HTMLImageElement'));
+      img.src = objectUrl;
+    });
+
+    const width = img.naturalWidth;
+    const height = img.naturalHeight;
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+      throw new Error(`Loaded image has invalid dimensions (${width}x${height})`);
+    }
+
+    return {
+      image: img,
+      width,
+      height,
+      cleanup: () => {
+        URL.revokeObjectURL(objectUrl);
+        img.onload = null;
+        img.onerror = null;
+        img.src = '';
+      },
+    };
+  } catch (error) {
+    URL.revokeObjectURL(objectUrl);
+    img.onload = null;
+    img.onerror = null;
+    img.src = '';
+    throw error;
+  }
 }
 
 /**
@@ -259,12 +326,14 @@ export async function removeWatermarkFromImageData(
 }
 
 /**
- * Process an HTMLImageElement, HTMLCanvasElement, or ImageBitmap directly.
+ * Process an HTMLImageElement or HTMLCanvasElement directly on a standard DOM canvas.
  */
 export async function removeWatermarkFromImage(
-  image: HTMLImageElement | HTMLCanvasElement | ImageBitmap,
+  image: HTMLImageElement | HTMLCanvasElement,
   options: RemoveOptions = {}
 ): Promise<CanvasRemovalResult> {
+  assertEmbeddedAlphaMapsReady();
+
   const engine =
     options.engine instanceof WatermarkEngine
       ? options.engine
@@ -314,7 +383,7 @@ export function getWatermarkStatusPresentation(
       confirmed: false,
       tone: 'neutral',
       label: 'No Watermark Found',
-      detail: 'Original image preserved untouched.',
+      detail: 'Original pixels preserved.',
     };
   }
 
@@ -355,197 +424,41 @@ export function getWatermarkStatusPresentation(
   };
 }
 
-// --- Web Worker orchestration for non-blocking mobile processing ---
-
-interface WorkerPendingJob {
-  resolve: (value: {
-    processedBuffer: ArrayBuffer;
-    mimeType: string;
-    meta: WatermarkMeta | null;
-    width: number;
-    height: number;
-  }) => void;
-  reject: (reason?: unknown) => void;
-}
-
-class WatermarkWorkerBridge {
-  private worker: Worker | null = null;
-  private nextId = 1;
-  private pending = new Map<number, WorkerPendingJob>();
-
-  private ensureWorker(): Worker {
-    if (this.worker) return this.worker;
-    const worker = new Worker(
-      new URL('../workers/watermarkWorker.ts', import.meta.url),
-      { type: 'module' }
-    );
-    worker.addEventListener('message', (event: MessageEvent) => {
-      const payload = event.data;
-      if (!payload || typeof payload.id !== 'number') return;
-      const job = this.pending.get(payload.id);
-      if (!job) return;
-      this.pending.delete(payload.id);
-      if (payload.ok) {
-        job.resolve(payload.result);
-      } else {
-        job.reject(new Error(payload.error?.message || 'Worker processing failed'));
-      }
-    });
-    worker.addEventListener('error', (event) => {
-      const error = new Error(event.message || 'Watermark worker error');
-      for (const job of this.pending.values()) {
-        job.reject(error);
-      }
-      this.pending.clear();
-      this.dispose();
-    });
-    this.worker = worker;
-    return worker;
-  }
-
-  async processBuffer(
-    inputBuffer: ArrayBuffer,
-    mimeType: string,
-    options: Omit<RemoveOptions, 'engine'> = {}
-  ) {
-    const worker = this.ensureWorker();
-    const id = this.nextId++;
-    return new Promise<{
-      processedBuffer: ArrayBuffer;
-      mimeType: string;
-      meta: WatermarkMeta | null;
-      width: number;
-      height: number;
-    }>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      worker.postMessage(
-        {
-          id,
-          type: 'process-image',
-          inputBuffer,
-          mimeType,
-          options,
-        },
-        [inputBuffer]
-      );
-    });
-  }
-
-  dispose() {
-    if (this.worker) {
-      this.worker.terminate();
-      this.worker = null;
-    }
-    this.pending.clear();
-  }
-}
-
-let workerBridge: WatermarkWorkerBridge | null = null;
-let workerDisabled = false;
-
-function canUseWorker(): boolean {
-  return (
-    !workerDisabled &&
-    typeof Worker !== 'undefined' &&
-    typeof OffscreenCanvas !== 'undefined' &&
-    typeof createImageBitmap === 'function'
-  );
-}
-
-async function decodeImageElement(blob: Blob): Promise<HTMLImageElement> {
-  const url = URL.createObjectURL(blob);
-  try {
-    const img = new Image();
-    img.decoding = 'async';
-    await new Promise<void>((resolve, reject) => {
-      img.onload = () => resolve();
-      img.onerror = () => reject(new Error('Failed to decode image'));
-      img.src = url;
-    });
-    return img;
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
-
 /**
- * Remove Gemini watermark from an image File/Blob completely client-side.
- * Uses a background Web Worker when supported, with automatic main-thread fallback.
+ * Remove Gemini watermark from an image File/Blob completely client-side using
+ * standard `HTMLImageElement` + DOM `document.createElement('canvas')` + `canvas.toBlob()`.
+ * Releases all canvas memory immediately after encoding and never swallows errors.
  */
 export async function removeWatermarkFromBlob(
   file: Blob,
   options: RemoveOptions = {}
 ): Promise<BlobRemovalResult> {
   const startedAt = performance.now();
-  const mimeType = file.type || 'image/png';
+  assertEmbeddedAlphaMapsReady();
 
-  if (canUseWorker() && !options.engine && !options.getAlphaMap) {
-    try {
-      if (!workerBridge) {
-        workerBridge = new WatermarkWorkerBridge();
-      }
-      const buffer = await file.arrayBuffer();
-      const workerResult = await workerBridge.processBuffer(buffer, mimeType, {
-        adaptiveMode: options.adaptiveMode,
-        aggressiveLocatedFallback: options.aggressiveLocatedFallback,
-        locatedAggressiveRemoval: options.locatedAggressiveRemoval,
-        debugTimings: options.debugTimings,
-      });
+  const loaded = await loadHtmlImageFromBlob(file);
+  let canvas: HTMLCanvasElement | null = null;
 
-      return {
-        blob: new Blob([workerResult.processedBuffer], {
-          type: workerResult.mimeType || 'image/png',
-        }),
-        meta: workerResult.meta,
-        width: workerResult.width,
-        height: workerResult.height,
-        elapsedMs: Math.round(performance.now() - startedAt),
-        usedWorker: true,
-      };
-    } catch {
-      // Disable worker path if blocked by environment/CSP and fall back cleanly
-      workerDisabled = true;
-      workerBridge?.dispose();
-      workerBridge = null;
-    }
-  }
-
-  let width = 0;
-  let height = 0;
-  let canvas: HTMLCanvasElement | OffscreenCanvas;
-  let meta: WatermarkMeta | null = null;
-
-  if (typeof createImageBitmap === 'function') {
-    const bitmap = await createImageBitmap(file);
-    try {
-      width = bitmap.width;
-      height = bitmap.height;
-      const result = await removeWatermarkFromImage(bitmap, options);
-      canvas = result.canvas;
-      meta = result.meta;
-    } finally {
-      if (typeof bitmap.close === 'function') {
-        bitmap.close();
-      }
-    }
-  } else {
-    const img = await decodeImageElement(file);
-    width = img.naturalWidth || img.width;
-    height = img.naturalHeight || img.height;
-    const result = await removeWatermarkFromImage(img, options);
+  try {
+    const result = await removeWatermarkFromImage(loaded.image, options);
     canvas = result.canvas;
-    meta = result.meta;
-  }
 
-  const blob = await canvasToBlob(canvas, 'image/png');
-  canvas.width = 0;
-  canvas.height = 0;
-  return {
-    blob,
-    meta,
-    width,
-    height,
-    elapsedMs: Math.round(performance.now() - startedAt),
-    usedWorker: false,
-  };
+    const blob = await canvasToBlob(canvas, 'image/png', {
+      nullBlobMessage: 'Stage 1 canvas.toBlob() returned null (mobile memory limit may be exceeded)',
+    });
+
+    return {
+      blob,
+      meta: result.meta,
+      width: loaded.width,
+      height: loaded.height,
+      elapsedMs: Math.round(performance.now() - startedAt),
+    };
+  } finally {
+    loaded.cleanup();
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
 }

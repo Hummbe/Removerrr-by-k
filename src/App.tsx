@@ -18,6 +18,7 @@ import {
 import {
   normalizeSupportedMimeType,
   processImagePipeline,
+  type PipelineDebugInfo,
   type PipelineStage,
 } from './lib/imagePipeline';
 import type {
@@ -45,6 +46,7 @@ interface ActiveJob {
   meta: WatermarkMeta | null;
   inputMetadata: MetadataScanReport | null;
   outputMetadata: MetadataScanReport | null;
+  debug: PipelineDebugInfo;
   totalMs: number | null;
 }
 
@@ -88,6 +90,11 @@ function createId(): string {
 function countMetadataTags(report: MetadataScanReport | null): number {
   if (!report) return 0;
   return report.foundTags.length + report.chunkFindings.length;
+}
+
+function formatKb(bytes: number | null): string {
+  if (bytes === null || !Number.isFinite(bytes)) return '—';
+  return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
 export function App() {
@@ -148,6 +155,21 @@ export function App() {
       meta: null,
       inputMetadata: null,
       outputMetadata: null,
+      debug: {
+        inputName: file.name || `image-${Date.now()}.png`,
+        inputMimeType: file.type || '(empty)',
+        inputSizeBytes: file.size,
+        naturalWidth: null,
+        naturalHeight: null,
+        maskLoaded: null,
+        watermarkDetected: null,
+        watermarkSource: null,
+        watermarkSkipReason: null,
+        modifiedPixels: null,
+        outputSizeBytes: null,
+        outputMimeType: null,
+        errorMessage: null,
+      },
       totalMs: null,
     };
 
@@ -163,6 +185,14 @@ export function App() {
           setJob((prev) =>
             prev && prev.id === initialJob.id
               ? { ...prev, stage, stageMessage: message }
+              : prev
+          );
+        },
+        onDebugUpdate: (patch) => {
+          if (generationRef.current !== generation) return;
+          setJob((prev) =>
+            prev && prev.id === initialJob.id
+              ? { ...prev, debug: { ...prev.debug, ...patch } }
               : prev
           );
         },
@@ -190,6 +220,7 @@ export function App() {
           meta: result.watermarkMeta,
           inputMetadata: result.inputMetadata,
           outputMetadata: result.outputMetadata,
+          debug: result.debug,
           totalMs: result.timings.totalMs,
         };
       });
@@ -209,6 +240,7 @@ export function App() {
               stage: 'error',
               stageMessage: 'Failed',
               error: exactMessage,
+              debug: { ...prev.debug, errorMessage: exactMessage },
             }
           : prev
       );
@@ -533,6 +565,68 @@ export function App() {
                 </div>
               </div>
             )}
+
+            {/* Temporary Mobile Debug Log Box */}
+            <section
+              aria-label="Debug Log"
+              className="rounded-2xl border border-zinc-800 bg-zinc-900/75 p-3 font-mono text-[11px] leading-relaxed text-zinc-300 space-y-1.5"
+            >
+              <div className="flex items-center justify-between border-b border-zinc-800 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                <span>Debug Log (Temp)</span>
+                <span>{job.stage}</span>
+              </div>
+
+              <div className="space-y-1 break-words">
+                <p>
+                  <span className="text-zinc-500">1. Input: </span>
+                  <span>
+                    {job.debug.inputName} | {job.debug.inputMimeType} |{' '}
+                    {formatKb(job.debug.inputSizeBytes)}
+                  </span>
+                </p>
+                <p>
+                  <span className="text-zinc-500">2. Decoded: </span>
+                  <span>
+                    {job.debug.naturalWidth && job.debug.naturalHeight
+                      ? `${job.debug.naturalWidth} × ${job.debug.naturalHeight}`
+                      : '—'}
+                  </span>
+                </p>
+                <p>
+                  <span className="text-zinc-500">3. Stage 1: </span>
+                  <span>
+                    maskLoaded={String(job.debug.maskLoaded ?? 'pending')} |
+                    detected=
+                    {job.debug.watermarkDetected === null
+                      ? 'pending'
+                      : job.debug.watermarkDetected
+                        ? `yes (${job.debug.watermarkSource ?? 'matched'})`
+                        : `no (${job.debug.watermarkSkipReason ?? 'none'})`}{' '}
+                    | modifiedPixels=
+                    {job.debug.modifiedPixels !== null
+                      ? job.debug.modifiedPixels.toLocaleString()
+                      : '—'}
+                  </span>
+                </p>
+                <p>
+                  <span className="text-zinc-500">4. Stage 2: </span>
+                  <span>
+                    outputSize={formatKb(job.debug.outputSizeBytes)} | outputMime=
+                    {job.debug.outputMimeType ?? '—'}
+                  </span>
+                </p>
+                <p>
+                  <span className="text-zinc-500">5. Error: </span>
+                  <span
+                    className={
+                      job.debug.errorMessage ? 'text-rose-400' : 'text-emerald-400'
+                    }
+                  >
+                    {job.debug.errorMessage ?? 'none'}
+                  </span>
+                </p>
+              </div>
+            </section>
           </main>
         )}
       </div>

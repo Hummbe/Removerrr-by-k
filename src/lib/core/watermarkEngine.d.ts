@@ -31,6 +31,8 @@ export function removeRepeatedWatermarkLayers(
 
 export type WatermarkEngineCanvas = HTMLCanvasElement & {
   __watermarkMeta?: WatermarkMeta;
+  __watermarkModifiedPixels?: number;
+  __watermarkMaskLoaded?: boolean;
   __watermarkTiming?: Record<string, unknown>;
 };
 

@@ -122,6 +122,11 @@ export interface RemoveOptions {
   alpha36V2?: Float32Array;
   alpha96Variants?: Record<string, Float32Array>;
   getAlphaMap?: (size: number | string) => Float32Array;
+  onStage1Progress?: (info: {
+    maskLoaded?: boolean;
+    naturalWidth?: number;
+    naturalHeight?: number;
+  }) => void;
 }
 
 export interface ImageDataRemovalResult {
@@ -132,6 +137,8 @@ export interface ImageDataRemovalResult {
 export interface CanvasRemovalResult {
   canvas: HTMLCanvasElement;
   meta: WatermarkMeta | null;
+  modifiedPixels: number;
+  maskLoaded: boolean;
 }
 
 export interface BlobRemovalResult {
@@ -140,6 +147,8 @@ export interface BlobRemovalResult {
   width: number;
   height: number;
   elapsedMs: number;
+  modifiedPixels: number;
+  maskLoaded: boolean;
 }
 
 export interface WatermarkStatusPresentation {
@@ -343,6 +352,8 @@ export async function removeWatermarkFromImage(
   return {
     canvas,
     meta: canvas.__watermarkMeta ?? null,
+    modifiedPixels: canvas.__watermarkModifiedPixels ?? 0,
+    maskLoaded: canvas.__watermarkMaskLoaded ?? true,
   };
 }
 
@@ -435,8 +446,13 @@ export async function removeWatermarkFromBlob(
 ): Promise<BlobRemovalResult> {
   const startedAt = performance.now();
   assertEmbeddedAlphaMapsReady();
+  options.onStage1Progress?.({ maskLoaded: true });
 
   const loaded = await loadHtmlImageFromBlob(file);
+  options.onStage1Progress?.({
+    naturalWidth: loaded.width,
+    naturalHeight: loaded.height,
+  });
   let canvas: HTMLCanvasElement | null = null;
 
   try {
@@ -453,6 +469,8 @@ export async function removeWatermarkFromBlob(
       width: loaded.width,
       height: loaded.height,
       elapsedMs: Math.round(performance.now() - startedAt),
+      modifiedPixels: result.modifiedPixels,
+      maskLoaded: result.maskLoaded,
     };
   } finally {
     loaded.cleanup();

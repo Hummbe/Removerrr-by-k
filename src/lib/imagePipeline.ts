@@ -19,12 +19,29 @@ export type PipelineStage =
 
 export type PipelineOutputFormat = 'auto' | SupportedImageMimeType;
 
+export interface PipelineDebugInfo {
+  inputName: string;
+  inputMimeType: string;
+  inputSizeBytes: number;
+  naturalWidth: number | null;
+  naturalHeight: number | null;
+  maskLoaded: boolean | null;
+  watermarkDetected: boolean | null;
+  watermarkSource: string | null;
+  watermarkSkipReason: string | null;
+  modifiedPixels: number | null;
+  outputSizeBytes: number | null;
+  outputMimeType: string | null;
+  errorMessage: string | null;
+}
+
 export interface PipelineOptions {
   adaptiveMode?: RemoveOptions['adaptiveMode'];
   outputFormat?: PipelineOutputFormat;
   quality?: number;
   signal?: AbortSignal;
   onStageChange?: (stage: PipelineStage, message: string) => void;
+  onDebugUpdate?: (patch: Partial<PipelineDebugInfo>) => void;
 }
 
 export interface PipelineResult {
@@ -35,6 +52,7 @@ export interface PipelineResult {
   watermarkMeta: WatermarkMeta | null;
   inputMetadata: MetadataScanReport;
   outputMetadata: MetadataScanReport;
+  debug: PipelineDebugInfo;
   timings: {
     watermarkMs: number;
     metadataMs: number;
@@ -79,9 +97,6 @@ function yieldToUiPaint(): Promise<void> {
  *   Stage 1 ("removing_watermark"): Runs Gemini Reverse Alpha Blending using standard DOM Canvas & HTMLImageElement.
  *   Stage 2 ("removing_metadata"): Re-encodes pixel buffer via fresh DOM Canvas + `canvas.toBlob()`,
  *     then scans the final Blob with `exifr` + container chunk inspection to confirm zero metadata.
- *
- * Emits live stage updates: "idle" -> "removing_watermark" -> "removing_metadata" -> "done" | "error".
- * Never swallows Stage 1 or Stage 2 errors.
  */
 export async function processImagePipeline(
   inputFile: Blob & { name?: string },
@@ -94,12 +109,35 @@ export async function processImagePipeline(
     quality = 0.96,
     signal,
     onStageChange,
+    onDebugUpdate,
   } = options;
+
+  const debugState: PipelineDebugInfo = {
+    inputName: inputFile.name || 'image',
+    inputMimeType: inputFile.type || '(empty)',
+    inputSizeBytes: inputFile.size,
+    naturalWidth: null,
+    naturalHeight: null,
+    maskLoaded: null,
+    watermarkDetected: null,
+    watermarkSource: null,
+    watermarkSkipReason: null,
+    modifiedPixels: null,
+    outputSizeBytes: null,
+    outputMimeType: null,
+    errorMessage: null,
+  };
+
+  const emitDebug = (patch: Partial<PipelineDebugInfo>) => {
+    Object.assign(debugState, patch);
+    onDebugUpdate?.(patch);
+  };
 
   const notify = (stage: PipelineStage, message: string) => {
     onStageChange?.(stage, message);
   };
 
+  emitDebug(debugState);
   notify('idle', 'Ready to process');
 
   try {
@@ -119,16 +157,35 @@ export async function processImagePipeline(
     try {
       stage1Result = await removeWatermarkFromBlob(inputFile, {
         adaptiveMode,
+        onStage1Progress: (info) => {
+          emitDebug({
+            ...(info.maskLoaded !== undefined ? { maskLoaded: info.maskLoaded } : {}),
+            ...(info.naturalWidth !== undefined ? { naturalWidth: info.naturalWidth } : {}),
+            ...(info.naturalHeight !== undefined ? { naturalHeight: info.naturalHeight } : {}),
+          });
+        },
       });
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') throw err;
       const msg = err instanceof Error ? err.message : String(err);
+      emitDebug({ maskLoaded: debugState.maskLoaded ?? false });
       throw new Error(`Stage 1 (Remove watermark) failed: ${msg}`);
     }
 
     if (!stage1Result?.blob || stage1Result.blob.size === 0 || stage1Result.blob === inputFile) {
       throw new Error('Stage 1 (Remove watermark) failed: did not produce a valid processed Blob');
     }
+
+    emitDebug({
+      naturalWidth: stage1Result.width,
+      naturalHeight: stage1Result.height,
+      maskLoaded: stage1Result.maskLoaded,
+      watermarkDetected: stage1Result.meta?.applied ?? false,
+      watermarkSource: stage1Result.meta?.source ?? null,
+      watermarkSkipReason: stage1Result.meta?.skipReason ?? null,
+      modifiedPixels: stage1Result.modifiedPixels,
+    });
+
     const watermarkMs = Math.round(performance.now() - stage1StartedAt);
 
     throwIfAborted(signal);
@@ -165,6 +222,11 @@ export async function processImagePipeline(
       throw new Error('Stage 2 (Remove metadata) failed: did not produce a newly encoded clean Blob');
     }
 
+    emitDebug({
+      outputSizeBytes: stage2Result.blob.size,
+      outputMimeType: stage2Result.mimeType,
+    });
+
     const metadataMs = Math.round(performance.now() - stage2StartedAt);
     const totalMs = Math.round(performance.now() - totalStartedAt);
 
@@ -179,6 +241,7 @@ export async function processImagePipeline(
       watermarkMeta: stage1Result.meta,
       inputMetadata,
       outputMetadata: stage2Result.verification,
+      debug: { ...debugState },
       timings: {
         watermarkMs,
         metadataMs,
@@ -188,6 +251,7 @@ export async function processImagePipeline(
   } catch (error) {
     const message =
       error instanceof Error ? error.message : 'Image processing failed';
+    emitDebug({ errorMessage: message });
     notify('error', message);
     throw error;
   }

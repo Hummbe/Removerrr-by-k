@@ -155,7 +155,23 @@ export class WatermarkEngine {
             ctx.putImageData(result.imageData, 0, 0);
             const putImageDataMs = now() - writeStartedAt;
 
+            const srcPixels = originalImageData.data;
+            const dstPixels = result.imageData.data;
+            let modifiedPixels = 0;
+            for (let i = 0; i < dstPixels.length; i += 4) {
+                if (
+                    srcPixels[i] !== dstPixels[i] ||
+                    srcPixels[i + 1] !== dstPixels[i + 1] ||
+                    srcPixels[i + 2] !== dstPixels[i + 2] ||
+                    srcPixels[i + 3] !== dstPixels[i + 3]
+                ) {
+                    modifiedPixels++;
+                }
+            }
+
             canvas.__watermarkMeta = result.meta;
+            canvas.__watermarkModifiedPixels = modifiedPixels;
+            canvas.__watermarkMaskLoaded = true;
             canvas.__watermarkTiming = {
                 drawMs,
                 getImageDataMs,

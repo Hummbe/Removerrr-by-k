@@ -61,11 +61,6 @@ export const ImagePreviewCard: React.FC<ImagePreviewCardProps> = ({
         >
           {showingBefore ? 'Before (Original)' : 'After (Cleaned)'}
         </span>
-
-        {/* Bottom hint pill */}
-        <span className="pointer-events-none absolute bottom-3 right-3 rounded-full bg-zinc-950/75 px-2.5 py-1 text-[10px] font-medium text-zinc-300 backdrop-blur-md border border-zinc-800/90">
-          Hold image to compare
-        </span>
       </div>
 
       {/* Simple Before / After Toggle */}

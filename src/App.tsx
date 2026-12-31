@@ -1,14 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Archive,
+  Check,
   CheckCircle2,
   Circle,
   Download,
   ImagePlus,
   Loader2,
+  Plus,
   RotateCcw,
   ShieldCheck,
   Sparkles,
+  X,
 } from 'lucide-react';
 import { ImagePreviewCard } from './components/ImagePreviewCard';
 import {
@@ -29,6 +33,7 @@ import {
   getWatermarkStatusPresentation,
   type WatermarkMeta,
 } from './lib/watermarkRemover';
+import { buildZipBlobSync, computeBlobCrc32 } from './lib/zipBuilder';
 
 interface ActiveJob {
   id: string;
@@ -37,6 +42,7 @@ interface ActiveJob {
   originalUrl: string;
   processedUrl: string | null;
   processedBlob: Blob | null;
+  processedCrc32: number | null;
   outputMimeType: SupportedImageMimeType;
   width: number;
   height: number;
@@ -97,190 +103,285 @@ function formatKb(bytes: number | null): string {
   return `${(bytes / 1024).toFixed(1)} KB`;
 }
 
+function revokeJobUrls(target: ActiveJob | null): void {
+  if (!target) return;
+  URL.revokeObjectURL(target.originalUrl);
+  if (target.processedUrl) URL.revokeObjectURL(target.processedUrl);
+}
+
 export function App() {
-  const [job, setJob] = useState<ActiveJob | null>(null);
+  const [jobs, setJobs] = useState<ActiveJob[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const jobRef = useRef<ActiveJob | null>(job);
-  jobRef.current = job;
+  const jobsRef = useRef<ActiveJob[]>(jobs);
+  jobsRef.current = jobs;
+
+  const pendingQueueRef = useRef<ActiveJob[]>([]);
+  const isProcessingRef = useRef(false);
   const abortControllerRef = useRef<AbortController | null>(null);
   const generationRef = useRef(0);
-
-  const revokeJobUrls = (target: ActiveJob | null) => {
-    if (!target) return;
-    URL.revokeObjectURL(target.originalUrl);
-    if (target.processedUrl) URL.revokeObjectURL(target.processedUrl);
-  };
 
   useEffect(() => {
     return () => {
       abortControllerRef.current?.abort();
-      revokeJobUrls(jobRef.current);
+      for (const job of jobsRef.current) {
+        revokeJobUrls(job);
+      }
     };
   }, []);
 
-  const startProcessingFile = useCallback(async (file: File) => {
-    const fileError = validateImageFile(file);
-    if (fileError) {
-      setValidationError(fileError);
-      return;
-    }
+  const selectedJob = useMemo(() => {
+    if (jobs.length === 0) return null;
+    return jobs.find((j) => j.id === selectedId) ?? jobs[0];
+  }, [jobs, selectedId]);
 
-    setValidationError(null);
-    generationRef.current += 1;
+  const drainQueue = useCallback(async () => {
+    if (isProcessingRef.current) return;
+    isProcessingRef.current = true;
     const generation = generationRef.current;
 
-    abortControllerRef.current?.abort();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    revokeJobUrls(jobRef.current);
-
-    const originalUrl = URL.createObjectURL(file);
-    const initialJob: ActiveJob = {
-      id: createId(),
-      file,
-      name: file.name || `image-${Date.now()}.png`,
-      originalUrl,
-      processedUrl: null,
-      processedBlob: null,
-      outputMimeType: normalizeSupportedMimeType(file),
-      width: 0,
-      height: 0,
-      stage: 'removing_watermark',
-      stageMessage: 'Removing Gemini watermark…',
-      error: null,
-      meta: null,
-      inputMetadata: null,
-      outputMetadata: null,
-      debug: {
-        inputName: file.name || `image-${Date.now()}.png`,
-        inputMimeType: file.type || '(empty)',
-        inputSizeBytes: file.size,
-        naturalWidth: null,
-        naturalHeight: null,
-        maskLoaded: null,
-        watermarkDetected: null,
-        watermarkSource: null,
-        watermarkSkipReason: null,
-        modifiedPixels: null,
-        outputSizeBytes: null,
-        outputMimeType: null,
-        errorMessage: null,
-      },
-      totalMs: null,
-    };
-
-    setJob(initialJob);
-
     try {
-      const result = await processImagePipeline(file, {
-        adaptiveMode: 'auto',
-        outputFormat: 'auto',
-        signal: controller.signal,
-        onStageChange: (stage, message) => {
-          if (generationRef.current !== generation) return;
-          setJob((prev) =>
-            prev && prev.id === initialJob.id
-              ? { ...prev, stage, stageMessage: message }
-              : prev
-          );
-        },
-        onDebugUpdate: (patch) => {
-          if (generationRef.current !== generation) return;
-          setJob((prev) =>
-            prev && prev.id === initialJob.id
-              ? { ...prev, debug: { ...prev.debug, ...patch } }
-              : prev
-          );
-        },
-      });
+      while (pendingQueueRef.current.length > 0) {
+        if (generationRef.current !== generation) break;
 
-      if (generationRef.current !== generation || controller.signal.aborted) {
-        return;
-      }
-
-      const processedUrl = URL.createObjectURL(result.blob);
-      setJob((prev) => {
-        if (!prev || prev.id !== initialJob.id) {
-          URL.revokeObjectURL(processedUrl);
-          return prev;
+        const nextJob = pendingQueueRef.current.shift()!;
+        // Skip if the user removed this item before its turn
+        if (!jobsRef.current.some((j) => j.id === nextJob.id)) {
+          continue;
         }
-        return {
-          ...prev,
-          width: result.width || prev.width,
-          height: result.height || prev.height,
-          processedUrl,
-          processedBlob: result.blob,
-          outputMimeType: result.mimeType,
-          stage: 'done',
-          stageMessage: 'Completed',
-          meta: result.watermarkMeta,
-          inputMetadata: result.inputMetadata,
-          outputMetadata: result.outputMetadata,
-          debug: result.debug,
-          totalMs: result.timings.totalMs,
-        };
-      });
-    } catch (err) {
-      if (
-        generationRef.current !== generation ||
-        (err instanceof Error && err.name === 'AbortError')
-      ) {
-        return;
-      }
-      const exactMessage =
-        err instanceof Error ? err.message : String(err || 'Failed to process image');
-      setJob((prev) =>
-        prev && prev.id === initialJob.id
-          ? {
-              ...prev,
-              stage: 'error',
-              stageMessage: 'Failed',
-              error: exactMessage,
-              debug: { ...prev.debug, errorMessage: exactMessage },
+
+        const controller = new AbortController();
+        abortControllerRef.current = controller;
+
+        try {
+          const result = await processImagePipeline(nextJob.file, {
+            adaptiveMode: 'auto',
+            outputFormat: 'auto',
+            signal: controller.signal,
+            onStageChange: (stage, message) => {
+              if (generationRef.current !== generation) return;
+              setJobs((prev) =>
+                prev.map((entry) =>
+                  entry.id === nextJob.id
+                    ? { ...entry, stage, stageMessage: message }
+                    : entry
+                )
+              );
+            },
+            onDebugUpdate: (patch) => {
+              if (generationRef.current !== generation) return;
+              setJobs((prev) =>
+                prev.map((entry) =>
+                  entry.id === nextJob.id
+                    ? { ...entry, debug: { ...entry.debug, ...patch } }
+                    : entry
+                )
+              );
+            },
+          });
+
+          if (generationRef.current !== generation || controller.signal.aborted) {
+            continue;
+          }
+
+          const processedCrc32 = await computeBlobCrc32(result.blob);
+          if (generationRef.current !== generation || controller.signal.aborted) {
+            continue;
+          }
+
+          const processedUrl = URL.createObjectURL(result.blob);
+          setJobs((prev) => {
+            const exists = prev.some((entry) => entry.id === nextJob.id);
+            if (!exists) {
+              URL.revokeObjectURL(processedUrl);
+              return prev;
             }
-          : prev
-      );
+            return prev.map((entry) => {
+              if (entry.id !== nextJob.id) return entry;
+              if (entry.processedUrl) URL.revokeObjectURL(entry.processedUrl);
+              return {
+                ...entry,
+                width: result.width || entry.width,
+                height: result.height || entry.height,
+                processedUrl,
+                processedBlob: result.blob,
+                processedCrc32,
+                outputMimeType: result.mimeType,
+                stage: 'done',
+                stageMessage: 'Completed',
+                meta: result.watermarkMeta,
+                inputMetadata: result.inputMetadata,
+                outputMetadata: result.outputMetadata,
+                debug: result.debug,
+                totalMs: result.timings.totalMs,
+              };
+            });
+          });
+        } catch (err) {
+          if (
+            generationRef.current !== generation ||
+            (err instanceof Error && err.name === 'AbortError')
+          ) {
+            continue;
+          }
+          const exactMessage =
+            err instanceof Error ? err.message : String(err || 'Failed to process image');
+          setJobs((prev) =>
+            prev.map((entry) =>
+              entry.id === nextJob.id
+                ? {
+                    ...entry,
+                    stage: 'error',
+                    stageMessage: 'Failed',
+                    error: exactMessage,
+                    debug: { ...entry.debug, errorMessage: exactMessage },
+                  }
+                : entry
+            )
+          );
+        }
+      }
+    } finally {
+      abortControllerRef.current = null;
+      isProcessingRef.current = false;
     }
   }, []);
 
-  // Support clipboard paste on desktop
+  const enqueueFiles = useCallback(
+    (incoming: File[]) => {
+      if (incoming.length === 0) return;
+
+      const validFiles: File[] = [];
+      const errors: string[] = [];
+
+      for (const file of incoming) {
+        const err = validateImageFile(file);
+        if (err) {
+          errors.push(err);
+        } else {
+          validFiles.push(file);
+        }
+      }
+
+      if (errors.length > 0) {
+        setValidationError(
+          errors.length === 1
+            ? errors[0]
+            : `${errors.length} unsupported file(s) skipped. Only PNG, JPG, and WebP images are supported.`
+        );
+      } else {
+        setValidationError(null);
+      }
+
+      if (validFiles.length === 0) return;
+
+      const created: ActiveJob[] = validFiles.map((file) => {
+        const fallbackName = `image-${Date.now()}.png`;
+        const fileName = file.name || fallbackName;
+        return {
+          id: createId(),
+          file,
+          name: fileName,
+          originalUrl: URL.createObjectURL(file),
+          processedUrl: null,
+          processedBlob: null,
+          processedCrc32: null,
+          outputMimeType: normalizeSupportedMimeType(file),
+          width: 0,
+          height: 0,
+          stage: 'idle',
+          stageMessage: 'Queued',
+          error: null,
+          meta: null,
+          inputMetadata: null,
+          outputMetadata: null,
+          debug: {
+            inputName: fileName,
+            inputMimeType: file.type || '(empty)',
+            inputSizeBytes: file.size,
+            naturalWidth: null,
+            naturalHeight: null,
+            maskLoaded: null,
+            watermarkDetected: null,
+            watermarkSource: null,
+            watermarkSkipReason: null,
+            modifiedPixels: null,
+            outputSizeBytes: null,
+            outputMimeType: null,
+            errorMessage: null,
+          },
+          totalMs: null,
+        };
+      });
+
+      const nextJobs = [...jobsRef.current, ...created];
+      jobsRef.current = nextJobs;
+      setJobs(nextJobs);
+      setSelectedId((prev) => prev ?? created[0].id);
+
+      pendingQueueRef.current.push(...created);
+      void drainQueue();
+    },
+    [drainQueue]
+  );
+
+  // Support clipboard paste on desktop (single or multiple images)
   useEffect(() => {
     const onPaste = (e: ClipboardEvent) => {
       const items = e.clipboardData?.items;
       if (!items) return;
+      const files: File[] = [];
       for (let i = 0; i < items.length; i++) {
         if (items[i].kind === 'file') {
           const file = items[i].getAsFile();
-          if (file) {
-            void startProcessingFile(file);
-            break;
-          }
+          if (file) files.push(file);
         }
+      }
+      if (files.length > 0) {
+        enqueueFiles(files);
       }
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [startProcessingFile]);
+  }, [enqueueFiles]);
 
   const handleReset = () => {
     generationRef.current += 1;
+    pendingQueueRef.current = [];
     abortControllerRef.current?.abort();
-    revokeJobUrls(jobRef.current);
-    setJob(null);
+    for (const job of jobsRef.current) {
+      revokeJobUrls(job);
+    }
+    jobsRef.current = [];
+    setJobs([]);
+    setSelectedId(null);
     setValidationError(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
-  const handleDownload = () => {
+  const handleRemoveJob = (id: string) => {
+    const target = jobsRef.current.find((j) => j.id === id) ?? null;
+    if (target) {
+      revokeJobUrls(target);
+    }
+    pendingQueueRef.current = pendingQueueRef.current.filter((j) => j.id !== id);
+    const next = jobsRef.current.filter((j) => j.id !== id);
+    jobsRef.current = next;
+    setJobs(next);
+    if (selectedId === id) {
+      setSelectedId(next[0]?.id ?? null);
+    }
+  };
+
+  const handleDownloadSingle = (targetJob: ActiveJob | null) => {
     if (
-      !job ||
-      job.stage !== 'done' ||
-      !job.processedBlob ||
-      job.processedBlob === job.file
+      !targetJob ||
+      targetJob.stage !== 'done' ||
+      !targetJob.processedBlob ||
+      targetJob.processedBlob === targetJob.file
     ) {
       setValidationError(
         'Processed output Blob is unavailable. Please re-process the image.'
@@ -289,33 +390,75 @@ export function App() {
     }
 
     triggerBlobDownload(
-      job.processedBlob,
-      buildCleanFilename(job.name, job.outputMimeType)
+      targetJob.processedBlob,
+      buildCleanFilename(targetJob.name, targetJob.outputMimeType)
     );
   };
 
-  const step1State: 'pending' | 'active' | 'done' | 'error' = !job
-    ? 'pending'
-    : job.stage === 'removing_watermark' || job.stage === 'idle'
-      ? 'active'
-      : job.stage === 'removing_metadata' || job.stage === 'done'
-        ? 'done'
-        : 'error';
+  const handleDownloadAll = () => {
+    const readyJobs = jobsRef.current.filter(
+      (j) =>
+        j.stage === 'done' &&
+        j.processedBlob !== null &&
+        j.processedBlob !== j.file &&
+        j.processedCrc32 !== null
+    );
 
-  const step2State: 'pending' | 'active' | 'done' | 'error' = !job
+    if (readyJobs.length === 0) {
+      setValidationError('No processed images are ready to download yet.');
+      return;
+    }
+
+    if (readyJobs.length === 1) {
+      handleDownloadSingle(readyJobs[0]);
+      return;
+    }
+
+    const zipBlob = buildZipBlobSync(
+      readyJobs.map((j) => ({
+        filename: buildCleanFilename(j.name, j.outputMimeType),
+        blob: j.processedBlob!,
+        crc32: j.processedCrc32!,
+      }))
+    );
+
+    triggerBlobDownload(zipBlob, `cleaned-images-${readyJobs.length}.zip`);
+  };
+
+  const doneCount = jobs.filter((j) => j.stage === 'done').length;
+  const errorCount = jobs.filter((j) => j.stage === 'error').length;
+  const isBatchMode = jobs.length > 1;
+  const anyProcessing = jobs.some(
+    (j) =>
+      j.stage === 'idle' ||
+      j.stage === 'removing_watermark' ||
+      j.stage === 'removing_metadata'
+  );
+
+  const step1State: 'pending' | 'active' | 'done' | 'error' = !selectedJob
     ? 'pending'
-    : job.stage === 'removing_metadata'
+    : selectedJob.stage === 'removing_watermark'
       ? 'active'
-      : job.stage === 'done'
+      : selectedJob.stage === 'removing_metadata' || selectedJob.stage === 'done'
         ? 'done'
-        : job.stage === 'error'
+        : selectedJob.stage === 'error'
           ? 'error'
           : 'pending';
 
-  const beforeMetaCount = countMetadataTags(job?.inputMetadata ?? null);
-  const afterMetaCount = countMetadataTags(job?.outputMetadata ?? null);
-  const watermarkStatus = job?.meta
-    ? getWatermarkStatusPresentation(job.meta)
+  const step2State: 'pending' | 'active' | 'done' | 'error' = !selectedJob
+    ? 'pending'
+    : selectedJob.stage === 'removing_metadata'
+      ? 'active'
+      : selectedJob.stage === 'done'
+        ? 'done'
+        : selectedJob.stage === 'error'
+          ? 'error'
+          : 'pending';
+
+  const beforeMetaCount = countMetadataTags(selectedJob?.inputMetadata ?? null);
+  const afterMetaCount = countMetadataTags(selectedJob?.outputMetadata ?? null);
+  const watermarkStatus = selectedJob?.meta
+    ? getWatermarkStatusPresentation(selectedJob.meta)
     : null;
 
   const metadataBadgeText =
@@ -336,24 +479,25 @@ export function App() {
       onDrop={(e) => {
         e.preventDefault();
         setDragActive(false);
-        const file = e.dataTransfer.files?.[0];
-        if (file) void startProcessingFile(file);
+        const files = e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+        if (files.length > 0) enqueueFiles(files);
       }}
     >
       <input
         ref={fileInputRef}
         type="file"
         accept="image/png,image/jpeg,image/webp"
+        multiple
         className="hidden"
         onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file) void startProcessingFile(file);
+          const files = e.target.files ? Array.from(e.target.files) : [];
+          if (files.length > 0) enqueueFiles(files);
           e.target.value = '';
         }}
       />
 
       {/* Centered Mobile-First App Shell (max 480px) */}
-      <div className="mx-auto w-full max-w-[480px] flex-1 flex flex-col px-4 pt-5 pb-36">
+      <div className="mx-auto w-full max-w-[480px] flex-1 flex flex-col px-4 pt-5 pb-40">
         {/* Header */}
         <header className="mb-5">
           <div className="flex items-center gap-2.5">
@@ -371,11 +515,11 @@ export function App() {
 
         {validationError && (
           <div className="mb-4 flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
-            <span>{validationError}</span>
+            <span className="break-words min-w-0">{validationError}</span>
             <button
               type="button"
               onClick={() => setValidationError(null)}
-              className="font-medium text-amber-300 underline"
+              className="shrink-0 font-medium text-amber-300 underline"
             >
               Dismiss
             </button>
@@ -383,7 +527,7 @@ export function App() {
         )}
 
         {/* Initial Upload Area */}
-        {!job ? (
+        {jobs.length === 0 ? (
           <main className="flex-1 flex flex-col justify-center pb-10">
             <button
               type="button"
@@ -400,15 +544,15 @@ export function App() {
 
               <div className="space-y-1.5">
                 <p className="text-base font-semibold text-white">
-                  Tap to choose a photo
+                  Tap to choose photo(s)
                 </p>
                 <p className="text-xs text-zinc-400">
-                  Opens photo gallery on mobile • Drag &amp; drop on desktop
+                  Select 1 or multiple images • Drag &amp; drop on desktop
                 </p>
               </div>
 
               <span className="inline-flex items-center rounded-full bg-emerald-500 px-5 py-2.5 text-xs font-semibold text-zinc-950 shadow-lg shadow-emerald-500/20">
-                Select Image
+                Select Images
               </span>
 
               <span className="text-[11px] text-zinc-500">
@@ -418,240 +562,383 @@ export function App() {
           </main>
         ) : (
           <main className="space-y-4">
-            {/* Live 2-Step Progress Tracker */}
-            <section
-              aria-label="Processing progress"
-              className="rounded-2xl border border-zinc-800/90 bg-zinc-900/65 p-3.5 space-y-2.5"
-            >
-              {/* Step 1: Remove watermark */}
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  {step1State === 'active' ? (
-                    <Loader2 className="h-4 w-4 shrink-0 animate-spin text-emerald-400" />
-                  ) : step1State === 'done' ? (
-                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-                  ) : step1State === 'error' ? (
-                    <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
-                  ) : (
-                    <Circle className="h-4 w-4 shrink-0 text-zinc-600" />
-                  )}
-                  <span
-                    className={`text-sm font-medium ${
-                      step1State === 'done' || step1State === 'active'
-                        ? 'text-zinc-100'
-                        : 'text-zinc-400'
-                    }`}
+            {/* Multi-Image Batch Strip (shown when 2+ images selected) */}
+            {isBatchMode && (
+              <section
+                aria-label="Selected images queue"
+                className="rounded-2xl border border-zinc-800/90 bg-zinc-900/65 p-3 space-y-2.5"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <div className="font-medium text-zinc-200">
+                    {anyProcessing ? (
+                      <span className="inline-flex items-center gap-1.5">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+                        Processing {Math.min(doneCount + errorCount + 1, jobs.length)} of{' '}
+                        {jobs.length}…
+                      </span>
+                    ) : (
+                      <span>
+                        <span className="font-mono text-emerald-400">
+                          {doneCount}/{jobs.length}
+                        </span>{' '}
+                        cleaned
+                        {errorCount > 0 ? (
+                          <span className="text-rose-400"> ({errorCount} failed)</span>
+                        ) : null}
+                      </span>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1 rounded-xl border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:bg-zinc-700 active:scale-[0.97]"
                   >
-                    1. Remove watermark
-                  </span>
+                    <Plus className="h-3 w-3" />
+                    Add
+                  </button>
                 </div>
-                <span className="text-[11px] font-medium text-zinc-400">
-                  {step1State === 'active'
-                    ? 'Running…'
-                    : step1State === 'done'
-                      ? watermarkStatus?.confirmed
-                        ? 'Cleaned'
-                        : 'Checked'
-                      : step1State === 'error'
-                        ? 'Failed'
-                        : 'Pending'}
-                </span>
-              </div>
 
-              {/* Step 2: Remove metadata */}
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  {step2State === 'active' ? (
-                    <Loader2 className="h-4 w-4 shrink-0 animate-spin text-emerald-400" />
-                  ) : step2State === 'done' ? (
-                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-                  ) : step2State === 'error' ? (
-                    <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
-                  ) : (
-                    <Circle className="h-4 w-4 shrink-0 text-zinc-600" />
-                  )}
-                  <span
-                    className={`text-sm font-medium ${
-                      step2State === 'done' || step2State === 'active'
-                        ? 'text-zinc-100'
-                        : 'text-zinc-500'
-                    }`}
-                  >
-                    2. Remove metadata
-                  </span>
-                </div>
-                <span className="text-[11px] font-medium text-zinc-400">
-                  {step2State === 'active'
-                    ? 'Stripping…'
-                    : step2State === 'done'
-                      ? 'Verified 0'
-                      : step2State === 'error'
-                        ? 'Failed'
-                        : 'Waiting'}
-                </span>
-              </div>
-            </section>
-
-            {/* Processing / Error / Finished Preview */}
-            {job.stage === 'done' && job.processedUrl ? (
-              <div className="space-y-3">
-                <ImagePreviewCard
-                  originalUrl={job.originalUrl}
-                  processedUrl={job.processedUrl}
-                  width={job.width}
-                  height={job.height}
-                  alt={job.name}
-                />
-
-                {/* Metadata Confirmation & Watermark Status Badges */}
-                <div className="flex flex-wrap items-center gap-2 min-w-0">
-                  <span className="inline-flex max-w-full items-center gap-1.5 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300">
-                    <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-                    <span className="break-words">{metadataBadgeText}</span>
-                  </span>
-
-                  {watermarkStatus && (
-                    <span
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium ${
-                        watermarkStatus.tone === 'success'
-                          ? 'border-zinc-800 bg-zinc-900 text-zinc-200'
-                          : watermarkStatus.tone === 'warning'
-                            ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
-                            : 'border-zinc-800 bg-zinc-900 text-zinc-400'
-                      }`}
-                    >
-                      {watermarkStatus.label}
-                    </span>
-                  )}
-
-                  {job.totalMs !== null && (
-                    <span className="ml-auto font-mono text-[11px] text-zinc-500">
-                      {job.totalMs} ms
-                    </span>
-                  )}
-                </div>
-              </div>
-            ) : (
-              <div className="relative flex min-h-[260px] w-full items-center justify-center overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/60">
-                <img
-                  src={job.originalUrl}
-                  alt={job.name}
-                  className="max-h-[50dvh] w-full object-contain opacity-35"
-                />
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-zinc-950/60 px-5 text-center backdrop-blur-xs">
-                  {job.stage === 'error' ? (
-                    <>
-                      <AlertCircle className="h-8 w-8 text-rose-400" />
-                      <p className="text-sm font-semibold text-rose-200">
-                        {job.error || 'Could not process this image'}
-                      </p>
-                      <button
-                        type="button"
-                        onClick={handleReset}
-                        className="mt-1 inline-flex items-center gap-1.5 rounded-full border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-800"
+                {/* Horizontal thumbnail selector */}
+                <div className="flex gap-2 overflow-x-auto pb-1">
+                  {jobs.map((item) => {
+                    const active = selectedJob?.id === item.id;
+                    const busy =
+                      item.stage === 'removing_watermark' ||
+                      item.stage === 'removing_metadata';
+                    return (
+                      <div
+                        key={item.id}
+                        className={`relative shrink-0 w-16 rounded-xl border p-1 transition ${
+                          active
+                            ? 'border-emerald-400 bg-emerald-500/10'
+                            : 'border-zinc-800 bg-zinc-950/70'
+                        }`}
                       >
-                        <RotateCcw className="h-3.5 w-3.5" />
-                        Process Another Image
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <Loader2 className="h-8 w-8 animate-spin text-emerald-400" />
-                      <p className="text-xs font-semibold text-white">
-                        {job.stageMessage}
-                      </p>
-                    </>
-                  )}
+                        <button
+                          type="button"
+                          onClick={() => setSelectedId(item.id)}
+                          className="block w-full text-left"
+                        >
+                          <div className="relative h-12 w-full overflow-hidden rounded-lg bg-zinc-900">
+                            <img
+                              src={item.processedUrl || item.originalUrl}
+                              alt={item.name}
+                              className="h-full w-full object-cover"
+                            />
+                            {busy && (
+                              <div className="absolute inset-0 flex items-center justify-center bg-zinc-950/70">
+                                <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+                              </div>
+                            )}
+                            {item.stage === 'done' && (
+                              <span className="absolute bottom-0.5 right-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-emerald-500 text-zinc-950">
+                                <Check className="h-2.5 w-2.5 stroke-[3]" />
+                              </span>
+                            )}
+                            {item.stage === 'error' && (
+                              <span className="absolute bottom-0.5 right-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-rose-500 text-white">
+                                <AlertCircle className="h-2.5 w-2.5" />
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-1 truncate text-[9px] text-zinc-300">
+                            {item.name}
+                          </p>
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Remove ${item.name}`}
+                          onClick={() => handleRemoveJob(item.id)}
+                          className="absolute -top-1.5 -right-1.5 flex h-4 w-4 items-center justify-center rounded-full border border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-white"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
-              </div>
+              </section>
             )}
 
-            {/* Temporary Mobile Debug Log Box */}
-            <section
-              aria-label="Debug Log"
-              className="rounded-2xl border border-zinc-800 bg-zinc-900/75 p-3 font-mono text-[11px] leading-relaxed text-zinc-300 space-y-1.5"
-            >
-              <div className="flex items-center justify-between border-b border-zinc-800 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                <span>Debug Log (Temp)</span>
-                <span>{job.stage}</span>
-              </div>
+            {/* Selected Image Live 2-Step Progress Tracker */}
+            {selectedJob && (
+              <>
+                <section
+                  aria-label="Processing progress"
+                  className="rounded-2xl border border-zinc-800/90 bg-zinc-900/65 p-3.5 space-y-2.5"
+                >
+                  {/* Step 1: Remove watermark */}
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {step1State === 'active' ? (
+                        <Loader2 className="h-4 w-4 shrink-0 animate-spin text-emerald-400" />
+                      ) : step1State === 'done' ? (
+                        <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                      ) : step1State === 'error' ? (
+                        <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
+                      ) : (
+                        <Circle className="h-4 w-4 shrink-0 text-zinc-600" />
+                      )}
+                      <span
+                        className={`text-sm font-medium ${
+                          step1State === 'done' || step1State === 'active'
+                            ? 'text-zinc-100'
+                            : 'text-zinc-400'
+                        }`}
+                      >
+                        1. Remove watermark
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-medium text-zinc-400">
+                      {step1State === 'active'
+                        ? 'Running…'
+                        : step1State === 'done'
+                          ? watermarkStatus?.confirmed
+                            ? 'Cleaned'
+                            : 'Checked'
+                          : step1State === 'error'
+                            ? 'Failed'
+                            : 'Queued'}
+                    </span>
+                  </div>
 
-              <div className="space-y-1 break-words">
-                <p>
-                  <span className="text-zinc-500">1. Input: </span>
-                  <span>
-                    {job.debug.inputName} | {job.debug.inputMimeType} |{' '}
-                    {formatKb(job.debug.inputSizeBytes)}
-                  </span>
-                </p>
-                <p>
-                  <span className="text-zinc-500">2. Decoded: </span>
-                  <span>
-                    {job.debug.naturalWidth && job.debug.naturalHeight
-                      ? `${job.debug.naturalWidth} × ${job.debug.naturalHeight}`
-                      : '—'}
-                  </span>
-                </p>
-                <p>
-                  <span className="text-zinc-500">3. Stage 1: </span>
-                  <span>
-                    maskLoaded={String(job.debug.maskLoaded ?? 'pending')} |
-                    detected=
-                    {job.debug.watermarkDetected === null
-                      ? 'pending'
-                      : job.debug.watermarkDetected
-                        ? `yes (${job.debug.watermarkSource ?? 'matched'})`
-                        : `no (${job.debug.watermarkSkipReason ?? 'none'})`}{' '}
-                    | modifiedPixels=
-                    {job.debug.modifiedPixels !== null
-                      ? job.debug.modifiedPixels.toLocaleString()
-                      : '—'}
-                  </span>
-                </p>
-                <p>
-                  <span className="text-zinc-500">4. Stage 2: </span>
-                  <span>
-                    outputSize={formatKb(job.debug.outputSizeBytes)} | outputMime=
-                    {job.debug.outputMimeType ?? '—'}
-                  </span>
-                </p>
-                <p>
-                  <span className="text-zinc-500">5. Error: </span>
-                  <span
-                    className={
-                      job.debug.errorMessage ? 'text-rose-400' : 'text-emerald-400'
-                    }
-                  >
-                    {job.debug.errorMessage ?? 'none'}
-                  </span>
-                </p>
-              </div>
-            </section>
+                  {/* Step 2: Remove metadata */}
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {step2State === 'active' ? (
+                        <Loader2 className="h-4 w-4 shrink-0 animate-spin text-emerald-400" />
+                      ) : step2State === 'done' ? (
+                        <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                      ) : step2State === 'error' ? (
+                        <AlertCircle className="h-4 w-4 shrink-0 text-rose-400" />
+                      ) : (
+                        <Circle className="h-4 w-4 shrink-0 text-zinc-600" />
+                      )}
+                      <span
+                        className={`text-sm font-medium ${
+                          step2State === 'done' || step2State === 'active'
+                            ? 'text-zinc-100'
+                            : 'text-zinc-500'
+                        }`}
+                      >
+                        2. Remove metadata
+                      </span>
+                    </div>
+                    <span className="text-[11px] font-medium text-zinc-400">
+                      {step2State === 'active'
+                        ? 'Stripping…'
+                        : step2State === 'done'
+                          ? 'Verified 0'
+                          : step2State === 'error'
+                            ? 'Failed'
+                            : 'Waiting'}
+                    </span>
+                  </div>
+                </section>
+
+                {/* Processing / Error / Finished Preview */}
+                {selectedJob.stage === 'done' && selectedJob.processedUrl ? (
+                  <div className="space-y-3">
+                    <ImagePreviewCard
+                      originalUrl={selectedJob.originalUrl}
+                      processedUrl={selectedJob.processedUrl}
+                      width={selectedJob.width}
+                      height={selectedJob.height}
+                      alt={selectedJob.name}
+                    />
+
+                    {/* Metadata Confirmation & Watermark Status Badges */}
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <span className="inline-flex max-w-full items-center gap-1.5 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300">
+                        <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                        <span className="break-words">{metadataBadgeText}</span>
+                      </span>
+
+                      {watermarkStatus && (
+                        <span
+                          className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium ${
+                            watermarkStatus.tone === 'success'
+                              ? 'border-zinc-800 bg-zinc-900 text-zinc-200'
+                              : watermarkStatus.tone === 'warning'
+                                ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                                : 'border-zinc-800 bg-zinc-900 text-zinc-400'
+                          }`}
+                        >
+                          {watermarkStatus.label}
+                        </span>
+                      )}
+
+                      {selectedJob.totalMs !== null && (
+                        <span className="ml-auto font-mono text-[11px] text-zinc-500">
+                          {selectedJob.totalMs} ms
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="relative flex min-h-[260px] w-full items-center justify-center overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-900/60">
+                    <img
+                      src={selectedJob.originalUrl}
+                      alt={selectedJob.name}
+                      className="max-h-[50dvh] w-full object-contain opacity-35"
+                    />
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-zinc-950/60 px-5 text-center backdrop-blur-xs">
+                      {selectedJob.stage === 'error' ? (
+                        <>
+                          <AlertCircle className="h-8 w-8 text-rose-400" />
+                          <p className="text-sm font-semibold text-rose-200 break-words max-w-full">
+                            {selectedJob.error || 'Could not process this image'}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={handleReset}
+                            className="mt-1 inline-flex items-center gap-1.5 rounded-full border border-zinc-700 bg-zinc-900 px-4 py-2 text-xs font-medium text-zinc-100 hover:bg-zinc-800"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            Process Another Image
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <Loader2 className="h-8 w-8 animate-spin text-emerald-400" />
+                          <p className="text-xs font-semibold text-white">
+                            {selectedJob.stageMessage}
+                          </p>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Temporary Mobile Debug Log Box */}
+                <section
+                  aria-label="Debug Log"
+                  className="rounded-2xl border border-zinc-800 bg-zinc-900/75 p-3 font-mono text-[11px] leading-relaxed text-zinc-300 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between border-b border-zinc-800 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    <span>Debug Log (Temp)</span>
+                    <span>{selectedJob.stage}</span>
+                  </div>
+
+                  <div className="space-y-1 break-words">
+                    <p>
+                      <span className="text-zinc-500">1. Input: </span>
+                      <span>
+                        {selectedJob.debug.inputName} | {selectedJob.debug.inputMimeType} |{' '}
+                        {formatKb(selectedJob.debug.inputSizeBytes)}
+                      </span>
+                    </p>
+                    <p>
+                      <span className="text-zinc-500">2. Decoded: </span>
+                      <span>
+                        {selectedJob.debug.naturalWidth && selectedJob.debug.naturalHeight
+                          ? `${selectedJob.debug.naturalWidth} × ${selectedJob.debug.naturalHeight}`
+                          : '—'}
+                      </span>
+                    </p>
+                    <p>
+                      <span className="text-zinc-500">3. Stage 1: </span>
+                      <span>
+                        maskLoaded={String(selectedJob.debug.maskLoaded ?? 'pending')} |
+                        detected=
+                        {selectedJob.debug.watermarkDetected === null
+                          ? 'pending'
+                          : selectedJob.debug.watermarkDetected
+                            ? `yes (${selectedJob.debug.watermarkSource ?? 'matched'})`
+                            : `no (${selectedJob.debug.watermarkSkipReason ?? 'none'})`}{' '}
+                        | modifiedPixels=
+                        {selectedJob.debug.modifiedPixels !== null
+                          ? selectedJob.debug.modifiedPixels.toLocaleString()
+                          : '—'}
+                      </span>
+                    </p>
+                    <p>
+                      <span className="text-zinc-500">4. Stage 2: </span>
+                      <span>
+                        outputSize={formatKb(selectedJob.debug.outputSizeBytes)} | outputMime=
+                        {selectedJob.debug.outputMimeType ?? '—'}
+                      </span>
+                    </p>
+                    <p>
+                      <span className="text-zinc-500">5. Error: </span>
+                      <span
+                        className={
+                          selectedJob.debug.errorMessage
+                            ? 'text-rose-400'
+                            : 'text-emerald-400'
+                        }
+                      >
+                        {selectedJob.debug.errorMessage ?? 'none'}
+                      </span>
+                    </p>
+                  </div>
+                </section>
+              </>
+            )}
           </main>
         )}
       </div>
 
-      {/* Fixed-Bottom Native Mobile Action Bar when finished */}
-      {job?.stage === 'done' && (
+      {/* Fixed-Bottom Native Mobile Action Bar */}
+      {jobs.length > 0 && (doneCount > 0 || !anyProcessing) && (
         <div className="fixed bottom-0 inset-x-0 z-30 border-t border-zinc-800/90 bg-zinc-950/90 backdrop-blur-xl">
           <div className="mx-auto w-full max-w-[480px] px-4 pt-3 pb-[max(0.875rem,env(safe-area-inset-bottom))] space-y-2">
-            <button
-              type="button"
-              onClick={handleDownload}
-              className="flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-emerald-500 px-4 text-sm font-bold text-zinc-950 shadow-lg shadow-emerald-500/20 hover:bg-emerald-400 active:scale-[0.98] transition"
-            >
-              <Download className="h-4 w-4 stroke-[2.4]" />
-              Download Image
-            </button>
+            {doneCount > 0 && (
+              <button
+                type="button"
+                onClick={isBatchMode ? handleDownloadAll : () => handleDownloadSingle(selectedJob)}
+                className="flex h-12 w-full items-center justify-center gap-2 rounded-2xl bg-emerald-500 px-4 text-sm font-bold text-zinc-950 shadow-lg shadow-emerald-500/20 hover:bg-emerald-400 active:scale-[0.98] transition"
+              >
+                {isBatchMode ? (
+                  <>
+                    <Archive className="h-4 w-4 stroke-[2.4]" />
+                    <span>
+                      Download All ({doneCount}
+                      {anyProcessing ? `/${jobs.length}` : ''})
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Download className="h-4 w-4 stroke-[2.4]" />
+                    <span>Download Image</span>
+                  </>
+                )}
+              </button>
+            )}
 
-            <button
-              type="button"
-              onClick={handleReset}
-              className="flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900 px-4 text-xs font-semibold text-zinc-200 hover:bg-zinc-800 active:scale-[0.98] transition"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              Process Another Image
-            </button>
+            <div className="flex items-center gap-2">
+              {isBatchMode && selectedJob?.stage === 'done' && (
+                <button
+                  type="button"
+                  onClick={() => handleDownloadSingle(selectedJob)}
+                  className="flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-3 text-xs font-semibold text-zinc-200 hover:bg-zinc-800 active:scale-[0.98] transition"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Save This</span>
+                </button>
+              )}
+
+              {!isBatchMode && (
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-3 text-xs font-semibold text-zinc-200 hover:bg-zinc-800 active:scale-[0.98] transition"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Add More</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={handleReset}
+                className="flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-900 px-3 text-xs font-semibold text-zinc-200 hover:bg-zinc-800 active:scale-[0.98] transition"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                <span>{isBatchMode ? 'Start New Batch' : 'Process Another Image'}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}
